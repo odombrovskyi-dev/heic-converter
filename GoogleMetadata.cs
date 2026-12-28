@@ -20,6 +20,9 @@ public class GoogleMetadata
 
     public GoogleMetadata(string exifTool) => this.exifTool = exifTool;
 
+    // Cancelling this also ends an ExifTool process that is still running.
+    public CancellationToken Cancel { get; set; }
+
     public static bool IsMedia(string path) => MediaTypes.Contains(Path.GetExtension(path).ToLowerInvariant());
 
     // Looks next to the app first, then on the PATH.
@@ -101,6 +104,7 @@ public class GoogleMetadata
 
     (int Code, string Out, string Error) Run(IEnumerable<string> args)
     {
+        Cancel.ThrowIfCancellationRequested();
         var argFile = Path.GetTempFileName();
         try
         {
@@ -113,9 +117,11 @@ public class GoogleMetadata
             };
             foreach (var a in new[] { "-charset", "filename=utf8", "-@", argFile }) start.ArgumentList.Add(a);
             using var process = Process.Start(start)!;
+            using var stop = Cancel.Register(() => { try { process.Kill(true); } catch (InvalidOperationException) { } });
             var error = process.StandardError.ReadToEndAsync();
             var output = process.StandardOutput.ReadToEnd();
             process.WaitForExit();
+            Cancel.ThrowIfCancellationRequested();
             return (process.ExitCode, output, error.Result);
         }
         finally { System.IO.File.Delete(argFile); }
@@ -184,7 +190,16 @@ public class GoogleMetadata
         if (!keepBackup) args.Add("-overwrite_original");
         args.AddRange(change.Tags);
         args.Add(change.File);
-        var result = Run(args);
+        var leftover = change.File + "_exiftool_tmp";
+        var hadLeftover = System.IO.File.Exists(leftover);
+        (int Code, string Out, string Error) result;
+        try { result = Run(args); }
+        catch (OperationCanceledException)
+        {
+            // A half-written temporary file would block the next run.
+            if (!hadLeftover) System.IO.File.Delete(leftover);
+            throw;
+        }
         if (result.Code != 0) throw new IOException(result.Error.Trim());
     }
 }
