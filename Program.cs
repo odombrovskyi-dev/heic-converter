@@ -3,6 +3,14 @@ using System.Windows.Forms;
 
 public class MainForm : Form
 {
+    // The compression choices for each format, in the order of the format list. The first is the default.
+    static readonly (string Name, int Level)[][] Levels =
+    {
+        new[] { ("Fast compression", 45), ("Smaller files (slower)", 75) },
+        new[] { ("Quality 95 (best)", 95), ("Quality 90", 90), ("Quality 80 (smallest)", 80) },
+        new[] { ("Compressed", 1), ("Uncompressed (fastest, large)", 0) },
+    };
+    readonly ComboBox compression = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
     readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, HorizontalScrollbar = true, SelectionMode = SelectionMode.MultiExtended };
     readonly ComboBox format = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
     readonly ProgressBar progress = new() { Dock = DockStyle.Bottom, Height = 12 };
@@ -28,13 +36,20 @@ public class MainForm : Form
         AutoScaleMode = AutoScaleMode.Dpi;
         AllowDrop = true;
 
-        format.Items.AddRange(new object[] { "PNG (lossless)", "JPG (smaller, quality 95)", "TIFF (lossless)" });
+        format.Items.AddRange(new object[] { "PNG (lossless)", "JPG (smaller)", "TIFF (lossless)" });
+        format.SelectedIndexChanged += (_, _) =>
+        {
+            compression.Items.Clear();
+            compression.Items.AddRange(Levels[format.SelectedIndex].Select(l => (object)l.Name).ToArray());
+            compression.SelectedIndex = 0;
+        };
         format.SelectedIndex = 0;
 
         var top = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
         top.Controls.AddRange(new Control[] { addFiles, addFolder, clear, google });
         var options = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true };
         options.Controls.Add(format);
+        options.Controls.Add(compression);
 
         var output = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 3 };
         output.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -124,38 +139,58 @@ public class MainForm : Form
         if (useJson.Checked && (metadata = CreateMetadata()) == null) return;
 
         var type = new[] { "png", "jpg", "tiff" }[format.SelectedIndex];
+        var level = Levels[format.SelectedIndex][compression.SelectedIndex].Level;
         SetBusy(true);
         var converted = 0;
         progress.Maximum = files.Count;
         progress.Value = 0;
         var failed = new List<string>();
         var notes = new List<string>();
-        foreach (var file in files)
+        // A few photos at once. Capped, because each large photo needs a lot of memory.
+        var workers = Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
+        using var slots = new SemaphoreSlim(workers);
+        var running = new List<Task>();
+        status.Text = $"Converting {files.Count} photo(s), up to {workers} at once...";
+
+        // Runs on the window's thread between the awaits, so the list and counters are safe to change.
+        async Task ConvertOne(string file)
         {
-            if (cancel.IsCancellationRequested) break;
-            status.Text = $"Converting {progress.Value + 1} of {files.Count}: {Path.GetFileName(file)}";
             try
             {
-                var target = await Task.Run(() => Converter.Convert(file, outputDir, type));
+                var target = await Task.Run(() => Converter.Convert(file, outputDir, type, level));
                 list.Items.Remove(file);
                 converted++;
                 if (metadata != null)
                 {
                     try
                     {
-                        await Task.Run(() =>
+                        var found = await Task.Run(() =>
                         {
                             var change = metadata.Plan(target, file);
                             if (change != null) metadata.Apply(change, keepBackup: false);
-                            else notes.Add($"{Path.GetFileName(file)}: no matching JSON file");
+                            return change != null;
                         });
+                        if (!found) notes.Add($"{Path.GetFileName(file)}: no matching JSON file");
                     }
                     catch (Exception ex) { notes.Add($"{Path.GetFileName(file)}: {ex.Message}"); }
                 }
             }
             catch (Exception ex) { failed.Add($"{Path.GetFileName(file)}: {ex.Message}"); }
-            progress.Value++;
+            finally
+            {
+                progress.Value++;
+                if (!cancel.IsCancellationRequested) status.Text = $"Finished {progress.Value} of {files.Count}";
+                slots.Release();
+            }
         }
+
+        foreach (var file in files)
+        {
+            await slots.WaitAsync();
+            if (cancel.IsCancellationRequested) { slots.Release(); break; }
+            running.Add(ConvertOne(file));
+        }
+        await Task.WhenAll(running);
         SetBusy(false);
         status.Text = $"{(cancel.IsCancellationRequested ? "Stopped" : "Done")}: {converted} converted, {failed.Count} failed.";
         if (closeWhenDone) return;
@@ -251,7 +286,7 @@ public class MainForm : Form
         if (value) { cancel.Dispose(); cancel = new CancellationTokenSource(); }
         convert.Text = value ? "Stop" : "Convert";
         convert.Enabled = true;
-        foreach (var c in new Control[] { addFiles, addFolder, clear, format, outputBox, browse, google, useJson }) c.Enabled = !value;
+        foreach (var c in new Control[] { addFiles, addFolder, clear, format, compression, outputBox, browse, google, useJson }) c.Enabled = !value;
         if (!value && closeWhenDone) BeginInvoke(Close);
     }
 
