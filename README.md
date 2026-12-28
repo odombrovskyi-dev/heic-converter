@@ -4,7 +4,10 @@ A small Windows app that converts HEIC/HEIF photos to PNG, TIFF or JPG (quality 
 
 - Drag and drop photos or folders
 - Optional output folder (empty: next to each original)
-- Never overwrites existing files
+- Never overwrites existing files when converting
+- Optional: adds date, location and description from Google Takeout JSON files during conversion
+- Can also add them to existing photos and videos in a folder (originals kept as `name_original`)
+- The metadata features need [ExifTool](https://exiftool.org): `winget install -e --id OliverBetz.ExifTool`
 - PNG and TIFF add no further quality loss; 10-bit sources are saved as 16-bit PNG
 - Not carried over: HDR gain map, Live Photo video
 
