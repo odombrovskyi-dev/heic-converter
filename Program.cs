@@ -21,6 +21,8 @@ public class MainForm : Form
     MainForm()
     {
         Text = "HEIC Converter";
+        // The window and taskbar use the icon built into the .exe.
+        if (Environment.ProcessPath is { } exe) Icon = Icon.ExtractAssociatedIcon(exe);
         ClientSize = new Size(640, 440);
         MinimumSize = new Size(560, 360);
         Padding = new Padding(10);
