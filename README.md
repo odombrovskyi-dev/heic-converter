@@ -1,8 +1,10 @@
 # HEIC Converter
 
-A small Windows app that converts HEIC/HEIF photos to PNG, TIFF or JPG (quality 95).
+A small Windows app that converts HEIC/HEIF photos to PNG, TIFF or JPG.
 
 - Drag and drop photos or folders
+- Converts up to four photos at once
+- Selectable compression (PNG, TIFF) or quality (JPG)
 - Optional output folder (empty: next to each original)
 - Never overwrites existing files when converting
 - Optional: adds date, location and description from Google Takeout JSON files during conversion

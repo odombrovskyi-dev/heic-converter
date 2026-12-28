@@ -16,7 +16,7 @@ public class GoogleMetadata
     static readonly UTF8Encoding Utf8 = new(false);
 
     readonly string exifTool;
-    readonly Dictionary<string, List<Sidecar>> folders = new();
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<Sidecar>> folders = new();
 
     public GoogleMetadata(string exifTool) => this.exifTool = exifTool;
 
@@ -28,13 +28,25 @@ public class GoogleMetadata
 
     public static bool IsMedia(string path) => MediaTypes.Contains(Path.GetExtension(path).ToLowerInvariant());
 
-    // Looks next to the app first, then on the PATH.
+    // Looks next to the app, on the PATH and in the usual install folders.
     public static string? FindExifTool()
     {
         var name = OperatingSystem.IsWindows() ? "exiftool.exe" : "exiftool";
-        var dirs = new[] { AppContext.BaseDirectory, Path.GetDirectoryName(Environment.ProcessPath) ?? "" }
-            .Concat((Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator));
-        return dirs.Where(d => d.Length > 0).Select(d => Path.Combine(d, name)).FirstOrDefault(System.IO.File.Exists);
+        var dirs = new List<string> { AppContext.BaseDirectory, Path.GetDirectoryName(Environment.ProcessPath) ?? "" };
+        // The user and machine PATH are read fresh, because a PATH changed by an installer
+        // is often missing from the one this app inherited when it was started.
+        foreach (var scope in new[] { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine })
+            dirs.AddRange((Environment.GetEnvironmentVariable("PATH", scope) ?? "").Split(Path.PathSeparator));
+        if (OperatingSystem.IsWindows())
+        {
+            string Folder(Environment.SpecialFolder f) => Environment.GetFolderPath(f);
+            dirs.Add(Path.Combine(Folder(Environment.SpecialFolder.LocalApplicationData), "Programs", "ExifTool"));
+            dirs.Add(Path.Combine(Folder(Environment.SpecialFolder.ProgramFiles), "ExifTool"));
+            dirs.Add(Path.Combine(Folder(Environment.SpecialFolder.ProgramFilesX86), "ExifTool"));
+            dirs.Add(Path.Combine(Folder(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WinGet", "Links"));
+        }
+        return dirs.Select(d => d.Trim().Trim('"')).Where(d => d.Length > 0)
+            .Select(d => Path.Combine(d, name)).FirstOrDefault(System.IO.File.Exists);
     }
 
     static List<Sidecar> Load(string dir)
@@ -79,7 +91,7 @@ public class GoogleMetadata
     Sidecar? Find(string media)
     {
         var dir = Path.GetDirectoryName(Path.GetFullPath(media))!;
-        if (!folders.TryGetValue(dir, out var list)) folders[dir] = list = Load(dir);
+        var list = folders.GetOrAdd(dir, Load);
         var ext = Path.GetExtension(media);
         var baseName = Path.GetFileNameWithoutExtension(media);
         var number = "";
