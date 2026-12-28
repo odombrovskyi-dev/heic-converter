@@ -8,7 +8,10 @@ public static class Converter
     // format: "png", "jpg" or "tiff". Returns the path written. Never overwrites a file.
     public static string Convert(string source, string? outputDir, string format)
     {
-        using var image = new MagickImage(source);
+        // Force the HEIC decoder, so a different file type renamed to .heic is rejected
+        // instead of being handed to whichever decoder matches its contents.
+        var settings = new MagickReadSettings { Format = MagickFormat.Heic };
+        using var image = new MagickImage(source, settings);
 
         // The decoder has already rotated the pixels, so stop viewers rotating them again.
         image.Orientation = Orientation.TopLeft;
