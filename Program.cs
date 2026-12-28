@@ -15,7 +15,8 @@ public class MainForm : Form
     readonly Button browse = new() { Text = "Browse...", AutoSize = true };
     readonly Button google = new() { Text = "Add Google metadata to folder...", AutoSize = true };
     readonly CheckBox useJson = new() { Text = "Look for Google metadata (JSON) files and add them during conversion", AutoSize = true, Dock = DockStyle.Bottom, Padding = new Padding(3, 4, 0, 4) };
-    bool busy;
+    bool busy, closeWhenDone;
+    CancellationTokenSource cancel = new();
 
     MainForm()
     {
@@ -72,7 +73,8 @@ public class MainForm : Form
             if (d.ShowDialog(this) == DialogResult.OK) outputBox.Text = d.SelectedPath;
         };
         google.Click += async (_, _) => await UpdateFolder();
-        convert.Click += async (_, _) => await ConvertAll();
+        // The same button stops a running job.
+        convert.Click += async (_, _) => { if (busy) Stop(); else await ConvertAll(); };
         DragEnter += (_, e) => e.Effect = !busy && e.Data!.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
         DragDrop += (_, e) => { if (!busy && e.Data!.GetData(DataFormats.FileDrop) is string[] p) Add(p); };
         list.KeyDown += (_, e) =>
@@ -80,7 +82,8 @@ public class MainForm : Form
             if (busy || e.KeyCode != Keys.Delete) return;
             foreach (var item in list.SelectedItems.Cast<object>().ToList()) list.Items.Remove(item);
         };
-        FormClosing += (_, e) => { if (busy) { e.Cancel = true; status.Text = "Please wait for the conversion to finish."; } };
+        // Closing while busy stops the job first, then closes, so no half-written files are left.
+        FormClosing += (_, e) => { if (busy) { e.Cancel = true; closeWhenDone = true; Stop(); } };
     }
 
     void Add(IEnumerable<string> paths)
@@ -122,17 +125,20 @@ public class MainForm : Form
 
         var type = new[] { "png", "jpg", "tiff" }[format.SelectedIndex];
         SetBusy(true);
+        var converted = 0;
         progress.Maximum = files.Count;
         progress.Value = 0;
         var failed = new List<string>();
         var notes = new List<string>();
         foreach (var file in files)
         {
+            if (cancel.IsCancellationRequested) break;
             status.Text = $"Converting {progress.Value + 1} of {files.Count}: {Path.GetFileName(file)}";
             try
             {
                 var target = await Task.Run(() => Converter.Convert(file, outputDir, type));
                 list.Items.Remove(file);
+                converted++;
                 if (metadata != null)
                 {
                     try
@@ -151,7 +157,8 @@ public class MainForm : Form
             progress.Value++;
         }
         SetBusy(false);
-        status.Text = $"Done: {files.Count - failed.Count} converted, {failed.Count} failed.";
+        status.Text = $"{(cancel.IsCancellationRequested ? "Stopped" : "Done")}: {converted} converted, {failed.Count} failed.";
+        if (closeWhenDone) return;
         if (notes.Count > 0)
             MessageBox.Show(this, string.Join("\n", notes.Take(10)), $"Converted, but {notes.Count} without Google details", MessageBoxButtons.OK, MessageBoxIcon.Information);
         if (failed.Count > 0)
@@ -176,16 +183,19 @@ public class MainForm : Form
         var folder = d.SelectedPath;
 
         SetBusy(true);
+        metadata.Cancel = cancel.Token;
+        var updated = 0;
         try
         {
             var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true };
-            var files = await Task.Run(() => Directory.EnumerateFiles(folder, "*", options).Where(GoogleMetadata.IsMedia).ToList());
+            var files = await Task.Run(() => Directory.EnumerateFiles(folder, "*", options).TakeWhile(_ => !cancel.IsCancellationRequested).Where(GoogleMetadata.IsMedia).ToList());
             var changes = new List<GoogleMetadata.Change>();
             var problems = new List<string>();
             progress.Maximum = Math.Max(files.Count, 1);
             progress.Value = 0;
             foreach (var file in files)
             {
+                cancel.Token.ThrowIfCancellationRequested();
                 status.Text = $"Checking {progress.Value + 1} of {files.Count}: {Path.GetFileName(file)}";
                 try
                 {
@@ -193,11 +203,12 @@ public class MainForm : Form
                     if (change != null) changes.Add(change);
                     else problems.Add($"No matching JSON file: {file}");
                 }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { problems.Add($"{file}: {ex.Message}"); }
                 progress.Value++;
             }
 
-            var updated = 0;
+            cancel.Token.ThrowIfCancellationRequested();
             var question = $"{changes.Count} file(s) can be updated, {problems.Count} will be skipped.\n\nEach original is kept next to it as name_original. Continue?";
             if (changes.Count > 0 && MessageBox.Show(this, question, "Add Google metadata", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
             {
@@ -205,8 +216,10 @@ public class MainForm : Form
                 progress.Value = 0;
                 foreach (var change in changes)
                 {
+                    cancel.Token.ThrowIfCancellationRequested();
                     status.Text = $"Updating {progress.Value + 1} of {changes.Count}: {Path.GetFileName(change.File)}";
                     try { await Task.Run(() => metadata.Apply(change, keepBackup: true)); updated++; }
+                    catch (OperationCanceledException) { throw; }
                     catch (Exception ex) { problems.Add($"{change.File}: {ex.Message}"); }
                     progress.Value++;
                 }
@@ -220,14 +233,26 @@ public class MainForm : Form
                 status.Text += " See metadata-problems.txt in that folder.";
             }
         }
+        catch (OperationCanceledException) { status.Text = $"Stopped: {updated} file(s) updated."; }
         catch (Exception ex) { MessageBox.Show(this, ex.Message, "Could not finish", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
         finally { SetBusy(false); }
+    }
+
+    void Stop()
+    {
+        cancel.Cancel();
+        convert.Enabled = false;
+        convert.Text = "Stopping...";
     }
 
     void SetBusy(bool value)
     {
         busy = value;
-        foreach (var c in new Control[] { addFiles, addFolder, clear, convert, format, outputBox, browse, google, useJson }) c.Enabled = !value;
+        if (value) { cancel.Dispose(); cancel = new CancellationTokenSource(); }
+        convert.Text = value ? "Stop" : "Convert";
+        convert.Enabled = true;
+        foreach (var c in new Control[] { addFiles, addFolder, clear, format, outputBox, browse, google, useJson }) c.Enabled = !value;
+        if (!value && closeWhenDone) BeginInvoke(Close);
     }
 
     [STAThread]
