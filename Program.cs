@@ -125,7 +125,6 @@ public class MainForm : Form
 
         var type = new[] { "png", "jpg", "tiff" }[format.SelectedIndex];
         SetBusy(true);
-        if (metadata != null) metadata.Cancel = cancel.Token;
         var converted = 0;
         progress.Maximum = files.Count;
         progress.Value = 0;
@@ -151,7 +150,6 @@ public class MainForm : Form
                             else notes.Add($"{Path.GetFileName(file)}: no matching JSON file");
                         });
                     }
-                    catch (OperationCanceledException) { notes.Add($"{Path.GetFileName(file)}: stopped before the details were added"); }
                     catch (Exception ex) { notes.Add($"{Path.GetFileName(file)}: {ex.Message}"); }
                 }
             }

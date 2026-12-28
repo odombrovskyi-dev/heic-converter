@@ -23,6 +23,9 @@ public class GoogleMetadata
     // Cancelling this also ends an ExifTool process that is still running.
     public CancellationToken Cancel { get; set; }
 
+    // A hung ExifTool is ended after this long, so a job can never wait for it forever.
+    public TimeSpan TimeLimit { get; set; } = TimeSpan.FromMinutes(5);
+
     public static bool IsMedia(string path) => MediaTypes.Contains(Path.GetExtension(path).ToLowerInvariant());
 
     // Looks next to the app first, then on the PATH.
@@ -117,11 +120,14 @@ public class GoogleMetadata
             };
             foreach (var a in new[] { "-charset", "filename=utf8", "-@", argFile }) start.ArgumentList.Add(a);
             using var process = Process.Start(start)!;
-            using var stop = Cancel.Register(() => { try { process.Kill(true); } catch (InvalidOperationException) { } });
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(Cancel);
+            limit.CancelAfter(TimeLimit);
+            using var stop = limit.Token.Register(() => { try { process.Kill(true); } catch (InvalidOperationException) { } });
             var error = process.StandardError.ReadToEndAsync();
             var output = process.StandardOutput.ReadToEnd();
             process.WaitForExit();
             Cancel.ThrowIfCancellationRequested();
+            if (limit.IsCancellationRequested) throw new IOException("ExifTool did not finish in time and was ended.");
             return (process.ExitCode, output, error.Result);
         }
         finally { System.IO.File.Delete(argFile); }
@@ -194,7 +200,7 @@ public class GoogleMetadata
         var hadLeftover = System.IO.File.Exists(leftover);
         (int Code, string Out, string Error) result;
         try { result = Run(args); }
-        catch (OperationCanceledException)
+        catch (Exception e) when (e is OperationCanceledException or IOException)
         {
             // A half-written temporary file would block the next run.
             if (!hadLeftover) System.IO.File.Delete(leftover);
